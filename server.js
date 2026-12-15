@@ -11,7 +11,7 @@ const PORT = process.env.PORT || 3000;
 const MONGO_URI = process.env.MONGO_URI;
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
 
-const TEXT_MODEL = "llama-3.3-70b-versatile";
+const TEXT_MODEL = "openai/gpt-oss-120b";
 const VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
 const STRICT_AI_CUTOFF = 95;
 
@@ -88,6 +88,19 @@ function normalizePct(val) {
   return Math.min(100, Math.max(0, Math.round(scaled)));
 }
 
+function extractJsonObject(rawText) {
+  const cleaned = String(rawText || "")
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start !== -1 && end !== -1 && end > start) {
+    return JSON.parse(cleaned.slice(start, end + 1));
+  }
+  return JSON.parse(cleaned || "{}");
+}
+
 async function callGroq({ prompt, imageBase64 = null, imageMimeType = null }) {
   if (!GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY is not set in Railway Variables.");
@@ -117,7 +130,7 @@ async function callGroq({ prompt, imageBase64 = null, imageMimeType = null }) {
       messages: [
         {
           role: "system",
-          content: "You are a precise academic evaluator. Always respond with valid JSON only."
+          content: "You are a precise academic evaluator. Output strictly valid JSON with no markdown or extra commentary."
         },
         {
           role: "user",
@@ -135,14 +148,18 @@ async function callGroq({ prompt, imageBase64 = null, imageMimeType = null }) {
   }
 
   const rawText = data?.choices?.[0]?.message?.content || "{}";
-  return JSON.parse(rawText);
+  return extractJsonObject(rawText);
 }
 
 // ==========================================
 // API ROUTES
 // ==========================================
 app.get("/", (req, res) => {
-  res.json({ status: "EduPulse AI Backend (Groq + MongoDB Sync) Active" });
+  res.json({
+    status: "EduPulse AI Backend (Groq + MongoDB Sync) Active",
+    textModel: TEXT_MODEL,
+    visionModel: VISION_MODEL
+  });
 });
 
 app.post("/api/login/student", async (req, res) => {
@@ -240,7 +257,6 @@ app.post("/api/submissions", async (req, res) => {
 
     let documentText = extractedText ? String(extractedText) : "";
 
-    // Extract text if student uploaded a PDF
     if (fileBase64 && fileMimeType === "application/pdf") {
       try {
         const pdfBuffer = Buffer.from(fileBase64, "base64");
