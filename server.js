@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import mongoose from "mongoose";
+import pdfParse from "pdf-parse/lib/pdf-parse.js";
 
 const app = express();
 app.use(cors({ origin: "*" }));
@@ -8,10 +9,10 @@ app.use(express.json({ limit: "25mb" }));
 
 const PORT = process.env.PORT || 3000;
 const MONGO_URI = process.env.MONGO_URI;
-// Reads strictly from Railway Environment Variables (never hardcoded in GitHub)
-const API_KEY = (process.env.GEMINI_API_KEY || "").trim();
+const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
 
-const MODEL_NAME = "gemini-3.5-flash-lite";
+const TEXT_MODEL = "llama-3.3-70b-versatile";
+const VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
 const STRICT_AI_CUTOFF = 95;
 
 // ==========================================
@@ -87,33 +88,61 @@ function normalizePct(val) {
   return Math.min(100, Math.max(0, Math.round(scaled)));
 }
 
-async function callModel(parts) {
-  if (!API_KEY) throw new Error("GEMINI_API_KEY is not set in Railway Variables.");
+async function callGroq({ prompt, imageBase64 = null, imageMimeType = null }) {
+  if (!GROQ_API_KEY) {
+    throw new Error("GROQ_API_KEY is not set in Railway Variables.");
+  }
 
-  const isVertexKey = API_KEY.startsWith("AQ.");
-  const url = isVertexKey
-    ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${MODEL_NAME}:generateContent?key=${encodeURIComponent(API_KEY)}`
-    : `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${encodeURIComponent(API_KEY)}`;
+  const isImage = Boolean(imageBase64 && imageMimeType && imageMimeType.startsWith("image/"));
+  const model = isImage ? VISION_MODEL : TEXT_MODEL;
 
-  const res = await fetch(url, {
+  const userContent = isImage
+    ? [
+        { type: "text", text: prompt },
+        {
+          type: "image_url",
+          image_url: { url: `data:${imageMimeType};base64,${imageBase64}` }
+        }
+      ]
+    : prompt;
+
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${GROQ_API_KEY}`
+    },
     body: JSON.stringify({
-      contents: [{ role: "user", parts }],
-      generationConfig: { temperature: 0.15, responseMimeType: "application/json" }
+      model,
+      messages: [
+        {
+          role: "system",
+          content: "You are a precise academic evaluator. Always respond with valid JSON only."
+        },
+        {
+          role: "user",
+          content: userContent
+        }
+      ],
+      temperature: 0.15,
+      response_format: { type: "json_object" }
     })
   });
 
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error?.message || "Gemini API error");
-  return JSON.parse(data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}");
+  if (!res.ok) {
+    throw new Error(data.error?.message || "Groq API request failed.");
+  }
+
+  const rawText = data?.choices?.[0]?.message?.content || "{}";
+  return JSON.parse(rawText);
 }
 
 // ==========================================
 // API ROUTES
 // ==========================================
 app.get("/", (req, res) => {
-  res.json({ status: "EduPulse AI Backend & MongoDB Sync Active" });
+  res.json({ status: "EduPulse AI Backend (Groq + MongoDB Sync) Active" });
 });
 
 app.post("/api/login/student", async (req, res) => {
@@ -169,7 +198,7 @@ Total Marks: ${maxMarks}
 Instructions: ${rawPrompt}
 Return ONLY valid JSON: { "tasks": ["Task 1 (X Marks): ...", "Task 2 (Y Marks): ..."] }`;
 
-    const aiRes = await callModel([{ text: prompt }]);
+    const aiRes = await callGroq({ prompt });
     const saved = await Assignment.create({
       assignmentId: "ASG-" + Math.floor(100 + Math.random() * 900),
       batch,
@@ -209,6 +238,19 @@ app.post("/api/submissions", async (req, res) => {
       .map(s => `${s.studentName}: ${s.summaryExtract || s.feedback}`)
       .join("\n---\n");
 
+    let documentText = extractedText ? String(extractedText) : "";
+
+    // Extract text if student uploaded a PDF
+    if (fileBase64 && fileMimeType === "application/pdf") {
+      try {
+        const pdfBuffer = Buffer.from(fileBase64, "base64");
+        const parsedPdf = await pdfParse(pdfBuffer);
+        documentText += "\n" + (parsedPdf.text || "");
+      } catch (pdfErr) {
+        documentText += "\n[Note: Uploaded PDF could not be text-parsed; evaluate notes/link.]";
+      }
+    }
+
     const evalPrompt = `You are a STRICT forensic academic integrity auditor and grader.
 1. FORENSIC AI DETECTION (0 to 100 whole integer): Scrutinize sentence uniformity, generic LLM phrasing, and AI transitions. Be strict. If aiConfidence > 95, you MUST set "marksAwarded" to 0.
 2. TASK GRADING & PLAGIARISM CHECK: Grade out of ${asg.maxMarks} marks against the required tasks, and check thematic/copy-paste overlap against PEER SUBMISSIONS (0 to 100 whole integer).
@@ -220,6 +262,9 @@ ${asg.tasks.join("\n")}
 
 Student Notes: ${notes || "None"}
 Drive Link: ${driveLink || "None"}
+Attached Document Text:
+${documentText ? documentText.slice(0, 14000) : "None (check attached image if provided)"}
+
 Peer Submissions:
 ${peerContext || "None yet"}
 
@@ -232,13 +277,12 @@ Return ONLY valid JSON with WHOLE INTEGERS:
   "feedback": "Task-by-task marks breakdown and originality analysis"
 }`;
 
-    const parts = [{ text: evalPrompt }];
-    if (extractedText) parts.push({ text: "DOCX TEXT:\n" + String(extractedText).slice(0, 14000) });
-    if (fileBase64 && fileMimeType) {
-      parts.push({ inlineData: { mimeType: fileMimeType, data: fileBase64 } });
-    }
+    const aiEval = await callGroq({
+      prompt: evalPrompt,
+      imageBase64: fileMimeType?.startsWith("image/") ? fileBase64 : null,
+      imageMimeType: fileMimeType?.startsWith("image/") ? fileMimeType : null
+    });
 
-    const aiEval = await callModel(parts);
     const aiPct = normalizePct(aiEval.aiConfidence);
     const plagPct = normalizePct(aiEval.plagiarismScore);
 
