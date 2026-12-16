@@ -5,7 +5,7 @@ import pdfParse from "pdf-parse/lib/pdf-parse.js";
 
 const app = express();
 app.use(cors({ origin: "*" }));
-app.use(express.json({ limit: "25mb" }));
+app.use(express.json({ limit: "35mb" }));
 
 const PORT = process.env.PORT || 3000;
 const MONGO_URI = process.env.MONGO_URI;
@@ -101,21 +101,25 @@ function extractJsonObject(rawText) {
   return JSON.parse(cleaned || "{}");
 }
 
-async function callGroq({ prompt, imageBase64 = null, imageMimeType = null }) {
+async function callGroq({ prompt, images = [] }) {
   if (!GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY is not set in Railway Variables.");
   }
 
-  const isImage = Boolean(imageBase64 && imageMimeType && imageMimeType.startsWith("image/"));
-  const model = isImage ? VISION_MODEL : TEXT_MODEL;
+  const validImages = (images || [])
+    .filter(img => img && img.data && img.mimeType && img.mimeType.startsWith("image/"))
+    .slice(0, 5); // Groq allows up to 5 images per request
 
-  const userContent = isImage
+  const hasImages = validImages.length > 0;
+  const model = hasImages ? VISION_MODEL : TEXT_MODEL;
+
+  const userContent = hasImages
     ? [
         { type: "text", text: prompt },
-        {
+        ...validImages.map(img => ({
           type: "image_url",
-          image_url: { url: `data:${imageMimeType};base64,${imageBase64}` }
-        }
+          image_url: { url: `data:${img.mimeType};base64,${img.data}` }
+        }))
       ]
     : prompt;
 
@@ -156,7 +160,7 @@ async function callGroq({ prompt, imageBase64 = null, imageMimeType = null }) {
 // ==========================================
 app.get("/", (req, res) => {
   res.json({
-    status: "EduPulse AI Backend (Groq + MongoDB Sync) Active",
+    status: "EduPulse AI Backend (Groq Multimodal + MongoDB Sync) Active",
     textModel: TEXT_MODEL,
     visionModel: VISION_MODEL
   });
@@ -240,6 +244,7 @@ app.post("/api/submissions", async (req, res) => {
       driveLink,
       notes,
       extractedText,
+      pageImages,
       fileBase64,
       fileMimeType
     } = req.body;
@@ -257,19 +262,26 @@ app.post("/api/submissions", async (req, res) => {
 
     let documentText = extractedText ? String(extractedText) : "";
 
-    if (fileBase64 && fileMimeType === "application/pdf") {
+    // Fallback server-side PDF text extraction if raw PDF was sent without client extraction
+    if (!documentText && fileBase64 && fileMimeType === "application/pdf") {
       try {
         const pdfBuffer = Buffer.from(fileBase64, "base64");
         const parsedPdf = await pdfParse(pdfBuffer);
         documentText += "\n" + (parsedPdf.text || "");
-      } catch (pdfErr) {
-        documentText += "\n[Note: Uploaded PDF could not be text-parsed; evaluate notes/link.]";
-      }
+      } catch (_) {}
+    }
+
+    // Collect all images to inspect (rendered PDF pages containing screenshots + any direct image upload)
+    const imagesToInspect = Array.isArray(pageImages) ? [...pageImages] : [];
+    if (fileBase64 && fileMimeType?.startsWith("image/")) {
+      imagesToInspect.push({ mimeType: fileMimeType, data: fileBase64 });
     }
 
     const evalPrompt = `You are a STRICT forensic academic integrity auditor and grader.
-1. FORENSIC AI DETECTION (0 to 100 whole integer): Scrutinize sentence uniformity, generic LLM phrasing, and AI transitions. Be strict. If aiConfidence > 95, you MUST set "marksAwarded" to 0.
-2. TASK GRADING & PLAGIARISM CHECK: Grade out of ${asg.maxMarks} marks against the required tasks, and check thematic/copy-paste overlap against PEER SUBMISSIONS (0 to 100 whole integer).
+Inspect BOTH the extracted text AND every attached image / PDF page screenshot (including UI screenshots, charts, code captures, diagrams, or handwritten pages).
+
+1. FORENSIC AI DETECTION (0 to 100 whole integer): Scrutinize sentence uniformity, generic LLM phrasing, AI transitions, or AI-generated visual/text artifacts. Be strict. If aiConfidence > 95, you MUST set "marksAwarded" to 0.
+2. TASK GRADING & PLAGIARISM CHECK: Grade out of ${asg.maxMarks} marks against the required tasks, explicitly verifying any required screenshots/proofs shown in the attached page images, and check overlap against PEER SUBMISSIONS (0 to 100 whole integer).
 
 Assignment: ${asg.title} (${asg.subject})
 Max Marks: ${asg.maxMarks}
@@ -279,7 +291,7 @@ ${asg.tasks.join("\n")}
 Student Notes: ${notes || "None"}
 Drive Link: ${driveLink || "None"}
 Attached Document Text:
-${documentText ? documentText.slice(0, 14000) : "None (check attached image if provided)"}
+${documentText ? documentText.slice(0, 14000) : "None (evaluate attached page screenshots/images)"}
 
 Peer Submissions:
 ${peerContext || "None yet"}
@@ -289,14 +301,13 @@ Return ONLY valid JSON with WHOLE INTEGERS:
   "marksAwarded": 0,
   "aiConfidence": 98,
   "plagiarismScore": 12,
-  "summaryExtract": "2-sentence summary of student's work",
-  "feedback": "Task-by-task marks breakdown and originality analysis"
+  "summaryExtract": "2-sentence summary of student's text and visual screenshots",
+  "feedback": "Task-by-task marks breakdown (including review of screenshots/images) and originality analysis"
 }`;
 
     const aiEval = await callGroq({
       prompt: evalPrompt,
-      imageBase64: fileMimeType?.startsWith("image/") ? fileBase64 : null,
-      imageMimeType: fileMimeType?.startsWith("image/") ? fileMimeType : null
+      images: imagesToInspect
     });
 
     const aiPct = normalizePct(aiEval.aiConfidence);
